@@ -39,3 +39,17 @@ func TestLaunchdPlistIsValidXML(t *testing.T) {
 		}
 	}
 }
+
+func TestSocketFromEndpoint(t *testing.T) {
+	for endpoint, want := range map[string]string{
+		"unix:///run/user/1000/rex/server.sock":                         "/run/user/1000/rex/server.sock",
+		"unix:///Users/a/Library/Application%20Support/rex/server.sock": "/Users/a/Library/Application Support/rex/server.sock",
+		"unix:///tmp/100%/rex.sock":                                     "/tmp/100%/rex.sock",
+		"https://host.example.com":                                      "",
+		"":                                                              "",
+	} {
+		if got := socketFromEndpoint(endpoint); got != want {
+			t.Errorf("socketFromEndpoint(%q) = %q, want %q", endpoint, got, want)
+		}
+	}
+}

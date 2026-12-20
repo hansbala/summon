@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -121,9 +122,7 @@ func rexSocketFinder(explicit string) func() string {
 		out, err := exec.CommandContext(ctx, "rex", "--autostart=false", "whoami", "--json").Output()
 		var who struct{ Endpoint string }
 		if err == nil && json.Unmarshal(out, &who) == nil {
-			if p, ok := strings.CutPrefix(who.Endpoint, "unix://"); ok {
-				found = p
-			}
+			found = socketFromEndpoint(who.Endpoint)
 		}
 		return found
 	}
@@ -164,6 +163,20 @@ func statusFlagSet() *flag.FlagSet {
 	fs.StringVar(&status.stateDir, "state-dir", defaultStateDir(), "ask the daemon that uses `DIR`")
 	fs.BoolVar(&status.json, "json", false, "output the status as JSON")
 	return fs
+}
+
+// socketFromEndpoint returns the socket path in a unix:// endpoint as rex
+// reports it, or "" for any other endpoint. The path is percent-encoded, so
+// a folder such as "Application Support" arrives as "Application%20Support".
+func socketFromEndpoint(endpoint string) string {
+	p, ok := strings.CutPrefix(endpoint, "unix://")
+	if !ok {
+		return ""
+	}
+	if decoded, err := url.PathUnescape(p); err == nil {
+		return decoded
+	}
+	return p
 }
 
 func cmdUp(*flag.FlagSet) error {
