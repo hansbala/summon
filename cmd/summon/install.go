@@ -154,7 +154,14 @@ func cmdInstall(fs *flag.FlagSet) error {
 		}
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
 		run("launchctl", "bootout", domain+"/"+launchdLabel) // not loaded on a first install
-		if err := run("launchctl", "bootstrap", domain, path); err != nil {
+		// bootout returns before the old service is gone, and bootstrap
+		// fails with an input/output error until it is.
+		err := run("launchctl", "bootstrap", domain, path)
+		for deadline := time.Now().Add(15 * time.Second); err != nil && time.Now().Before(deadline); {
+			time.Sleep(500 * time.Millisecond)
+			err = run("launchctl", "bootstrap", domain, path)
+		}
+		if err != nil {
 			return err
 		}
 		fmt.Println("Installed the Summon service. It starts now and whenever you log in.")
