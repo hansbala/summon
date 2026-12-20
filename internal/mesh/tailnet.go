@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 
 	"tailscale.com/client/local"
+	"tailscale.com/envknob"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
 )
@@ -67,16 +69,21 @@ type TailnetOptions struct {
 	Hostname   string
 	ControlURL string
 	Ephemeral  bool
+	SendLogs   bool        // upload Tailscale's diagnostic logs to Tailscale
 	Logf       logger.Logf // backend logs; nil discards
-	UserLogf   logger.Logf // sign-in links and similar
 }
 
 // NewTailnet starts the embedded node. The node may still need a sign-in;
 // Status reports the link.
 func NewTailnet(o TailnetOptions) (*Tailnet, error) {
-	logf := o.Logf
-	if logf == nil {
-		logf = logger.Discard
+	logf := logger.Discard
+	if o.Logf != nil {
+		logf = func(format string, args ...any) { o.Logf("%s", redactLinks(fmt.Sprintf(format, args...))) }
+	}
+	if !o.SendLogs {
+		// The library uploads its logs, which name this device and its
+		// peers, to log.tailscale.com unless told not to.
+		envknob.SetNoLogsNoSupport()
 	}
 	srv := &tsnet.Server{
 		Dir:        o.Dir,
@@ -84,7 +91,9 @@ func NewTailnet(o TailnetOptions) (*Tailnet, error) {
 		ControlURL: o.ControlURL,
 		Ephemeral:  o.Ephemeral,
 		Logf:       logf,
-		UserLogf:   o.UserLogf,
+		// The library reports the sign-in link here. Status carries it
+		// instead, so that it never reaches a log file.
+		UserLogf: logger.Discard,
 	}
 	if err := srv.Start(); err != nil {
 		return nil, fmt.Errorf("start tailscale node: %w", err)
@@ -157,6 +166,14 @@ func (m *Tailnet) Status(ctx context.Context) (Self, []Peer, error) {
 }
 
 func (m *Tailnet) Close() error { return m.srv.Close() }
+
+var linkRE = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// redactLinks removes URLs from a log line. A sign-in link lets whoever opens
+// it choose the account that owns this node, so it must not be logged.
+func redactLinks(line string) string {
+	return linkRE.ReplaceAllString(line, "[link removed]")
+}
 
 func firstLabel(dns string) string {
 	name, _, _ := strings.Cut(dns, ".")

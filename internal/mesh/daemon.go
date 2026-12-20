@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -36,9 +37,11 @@ type Daemon struct {
 	network Network
 	log     *slog.Logger
 
-	mu    sync.Mutex
-	self  Self
-	peers map[string]*peerSock // by name without the suffix
+	mu       sync.Mutex
+	self     Self
+	owner    *owner               // who this machine was set up for; nil until first sign-in
+	ownerErr error                // why nobody is admitted, if the owner check failed
+	peers    map[string]*peerSock // by name without the suffix
 
 	accepted, rejected, outbound atomic.Int64
 }
@@ -66,6 +69,77 @@ func (d *Daemon) PeersDir() string { return d.peersDir() }
 
 func (d *Daemon) peersDir() string    { return filepath.Join(d.cfg.StateDir, "peers") }
 func (d *Daemon) controlPath() string { return filepath.Join(d.cfg.StateDir, "control.sock") }
+func (d *Daemon) ownerPath() string   { return filepath.Join(d.cfg.StateDir, "owner") }
+
+// owner is the account a machine was set up for. It is recorded at the first
+// sign-in and never follows the node to another account: someone who gets
+// hold of a later sign-in link must not gain access by using it.
+type owner struct {
+	UserID int64  `json:"user_id"`
+	Login  string `json:"login"`
+}
+
+// setSelfLocked records the node's current state and checks it against the
+// recorded owner. The caller holds d.mu.
+func (d *Daemon) setSelfLocked(self Self) {
+	d.self = self
+	if d.cfg.AllowLogin != "" || self.State != "Running" || self.Tagged || self.UserID == 0 {
+		return // authorize refuses these cases, or --allow-login decides
+	}
+	if d.owner == nil && d.ownerErr == nil {
+		d.owner, d.ownerErr = loadOrRecordOwner(d.ownerPath(), owner{self.UserID, self.Login})
+		if d.ownerErr != nil {
+			d.log.Error("owner check failed; admitting nobody", "err", d.ownerErr)
+			return
+		}
+	}
+	if d.owner == nil {
+		return
+	}
+	var err error
+	if d.owner.UserID != self.UserID {
+		err = fmt.Errorf("this machine was set up for %s, but its node is now signed in as %s; "+
+			"if that is intended, delete %s and restart summon", d.owner.Login, self.Login, d.ownerPath())
+	}
+	if err != nil && (d.ownerErr == nil || d.ownerErr.Error() != err.Error()) {
+		d.log.Error("owner changed; admitting nobody", "err", err)
+	}
+	d.ownerErr = err
+}
+
+// loadOrRecordOwner reads the recorded owner, or records current as the owner
+// if there is none yet.
+func loadOrRecordOwner(path string, current owner) (*owner, error) {
+	data, err := os.ReadFile(path)
+	if err == nil {
+		var o owner
+		if err := json.Unmarshal(data, &o); err != nil || o.UserID == 0 {
+			return nil, fmt.Errorf("owner file %s is damaged; delete it and restart summon to record the owner again", path)
+		}
+		return &o, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read owner file: %w", err)
+	}
+	data, _ = json.Marshal(current)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+		return nil, fmt.Errorf("record owner: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return nil, fmt.Errorf("record owner: %w", err)
+	}
+	return &current, nil
+}
+
+// admit decides whether id may use this daemon, as a caller or as a peer.
+// The caller holds d.mu.
+func (d *Daemon) admitLocked(id Identity) error {
+	if d.ownerErr != nil {
+		return d.ownerErr
+	}
+	return authorize(d.self, d.cfg.AllowLogin, id)
+}
 
 // Run serves until ctx ends. It returns an error if another daemon already
 // uses the state directory.
@@ -130,15 +204,17 @@ func (d *Daemon) waitRunning(ctx context.Context) error {
 		self, _, err := d.network.Status(ctx)
 		if err == nil {
 			d.mu.Lock()
-			d.self = self
+			d.setSelfLocked(self)
 			d.mu.Unlock()
 			if self.State == "Running" {
 				d.log.Info("joined tailnet", "node", self.Name, "login", self.Login)
 				return nil
 			}
 			if self.AuthURL != "" && self.AuthURL != shown {
+				// The link itself stays out of the log: whoever opens it
+				// decides which account owns this node.
 				shown = self.AuthURL
-				d.log.Warn("sign-in needed: open this link", "url", self.AuthURL)
+				d.log.Warn("sign-in needed: run \"summon status\" to see the link")
 			}
 		}
 		select {
@@ -195,9 +271,17 @@ func (d *Daemon) handleInbound(ctx context.Context, c net.Conn) {
 	cancel()
 	if err == nil {
 		d.mu.Lock()
-		self := d.self
+		err = d.admitLocked(id)
 		d.mu.Unlock()
-		err = authorize(self, d.cfg.AllowLogin, id)
+	}
+	var head []byte
+	if err == nil {
+		// A web page open on one of the owner's devices connects from an
+		// admitted device too. Browsers can't hide that a request is theirs.
+		if head, err = readRequestHead(c); err == nil && fromBrowser(head) {
+			err = errors.New("request comes from a web page")
+			io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		}
 	}
 	if err != nil {
 		d.rejected.Add(1)
@@ -212,9 +296,80 @@ func (d *Daemon) handleInbound(ctx context.Context, c net.Conn) {
 		c.Close()
 		return
 	}
+	if _, err := rex.Write(head); err != nil {
+		d.log.Error("local Rex server closed the connection", "err", err)
+		c.Close()
+		rex.Close()
+		return
+	}
 	d.accepted.Add(1)
 	d.log.Info("accepted", "node", id.Node, "login", id.Login)
 	proxy(c, rex)
+}
+
+const (
+	maxRequestHead     = 64 << 10
+	requestHeadTimeout = 15 * time.Second
+)
+
+// readRequestHead reads the first HTTP request's line and headers from c,
+// along with any bytes that arrived after them. Rex speaks HTTP, so a caller
+// that sends anything else is turned away.
+func readRequestHead(c net.Conn) ([]byte, error) {
+	c.SetReadDeadline(time.Now().Add(requestHeadTimeout))
+	defer c.SetReadDeadline(time.Time{})
+	var head []byte
+	buf := make([]byte, 4096)
+	for {
+		n, err := c.Read(buf)
+		head = append(head, buf[:n]...)
+		if headEnd(head) >= 0 {
+			return head, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("no HTTP request: %w", err)
+		}
+		if len(head) > maxRequestHead {
+			return nil, errors.New("HTTP request headers are too large")
+		}
+	}
+}
+
+// headEnd returns the index just past the blank line that ends the request
+// headers, or -1. Lines may end in CRLF or a bare LF.
+func headEnd(b []byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\n' {
+			continue
+		}
+		rest := b[i+1:]
+		if len(rest) >= 1 && rest[0] == '\n' {
+			return i + 2
+		}
+		if len(rest) >= 2 && rest[0] == '\r' && rest[1] == '\n' {
+			return i + 3
+		}
+	}
+	return -1
+}
+
+// fromBrowser reports whether a request's headers say a web page sent it.
+// Browsers add Origin to every WebSocket handshake and every cross-site
+// request that can change anything, and pages cannot remove it. Rex's own
+// clients never send it.
+func fromBrowser(head []byte) bool {
+	lines := strings.Split(string(head[:headEnd(head)]), "\n")
+	for _, line := range lines[1:] {
+		name, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest":
+			return true
+		}
+	}
+	return false
 }
 
 var peerNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -231,7 +386,7 @@ func (d *Daemon) discover(ctx context.Context) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.self = self
+	d.setSelfLocked(self)
 
 	seen := map[string]bool{}
 	for _, p := range peers {
@@ -240,7 +395,7 @@ func (d *Daemon) discover(ctx context.Context) {
 			continue
 		}
 		// Only the owner's devices become peers, by the same rule as inbound.
-		if authorize(self, d.cfg.AllowLogin, Identity{UserID: p.UserID, Login: p.Login}) != nil {
+		if d.admitLocked(Identity{UserID: p.UserID, Login: p.Login}) != nil {
 			continue
 		}
 		seen[name] = true
@@ -305,7 +460,8 @@ func (d *Daemon) closePeers() {
 // Status is what "summon status" reports.
 type Status struct {
 	Self      Self         `json:"self"`
-	Allowed   string       `json:"allowed"` // who may connect inbound
+	Allowed   string       `json:"allowed"`           // who may connect inbound
+	Problem   string       `json:"problem,omitempty"` // why nobody may connect
 	RexSocket string       `json:"rex_socket"`
 	Port      int          `json:"port"`
 	Peers     []PeerStatus `json:"peers"`
@@ -337,8 +493,14 @@ func (d *Daemon) Status() Status {
 		Rejected:  d.rejected.Load(),
 		Outbound:  d.outbound.Load(),
 	}
+	if st.Allowed == "" && d.owner != nil {
+		st.Allowed = d.owner.Login
+	}
 	if st.Allowed == "" {
 		st.Allowed = d.self.Login
+	}
+	if d.ownerErr != nil && d.cfg.AllowLogin == "" {
+		st.Allowed, st.Problem = "", d.ownerErr.Error()
 	}
 	for _, ps := range d.peers {
 		p := ps.peer.Load()

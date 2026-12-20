@@ -133,7 +133,7 @@ func rexSocketFinder(explicit string) func() string {
 type upFlags struct {
 	stateDir, suffix, hostname, rexSock, allow, controlURL string
 	port                                                   int
-	verbose                                                bool
+	verbose, sendLogs                                      bool
 }
 
 var (
@@ -154,6 +154,7 @@ func upFlagSet() *flag.FlagSet {
 	fs.StringVar(&f.suffix, "suffix", "-summon", "treat tailnet devices named *`SUFFIX` as peers")
 	fs.IntVar(&f.port, "port", 80, "listen on tailnet `PORT`, and reach peers on it")
 	fs.StringVar(&f.controlURL, "control-url", "", "use the control server at `URL`, such as Headscale")
+	fs.BoolVar(&f.sendLogs, "send-tailscale-logs", false, "upload Tailscale's diagnostic logs to Tailscale, which some tailnets require")
 	fs.BoolVar(&f.verbose, "v", false, "also log Tailscale's own messages")
 	return fs
 }
@@ -197,6 +198,7 @@ func cmdUp(*flag.FlagSet) error {
 		Dir:        filepath.Join(f.stateDir, "tsnet"),
 		Hostname:   f.hostname,
 		ControlURL: f.controlURL,
+		SendLogs:   f.sendLogs,
 	}
 	if f.verbose {
 		opts.Logf = func(format string, a ...any) { log.Debug(fmt.Sprintf(format, a...)) }
@@ -257,7 +259,11 @@ func cmdStatus(*flag.FlagSet) error {
 	if st.Self.AuthURL != "" && st.Self.State != "Running" {
 		fmt.Printf("Sign in:  %s\n", st.Self.AuthURL)
 	}
-	fmt.Printf("Admits:   %s\n", orDash(st.Allowed))
+	if st.Problem != "" {
+		fmt.Printf("Admits:   nobody\nProblem:  %s\n", st.Problem)
+	} else {
+		fmt.Printf("Admits:   %s\n", orDash(st.Allowed))
+	}
 	fmt.Printf("Rex:      %s\n", orDash(st.RexSocket))
 	fmt.Printf("Inbound:  %d accepted, %d rejected\n", st.Accepted, st.Rejected)
 	fmt.Printf("Outbound: %d connections\n", st.Outbound)

@@ -16,7 +16,7 @@ func TestSystemdUnitQuotesArguments(t *testing.T) {
 }
 
 func TestLaunchdPlistIsValidXML(t *testing.T) {
-	plist := launchdPlist("/opt/summon", []string{"--hostname=a<b&c"}, "/bin:/x&y", "/logs/summon.log")
+	plist := launchdPlist("/opt/summon", []string{"--hostname=a<b&c"}, "/logs/a&b/summon.log")
 	var texts []string
 	dec := xml.NewDecoder(strings.NewReader(plist))
 	dec.Strict = true
@@ -33,7 +33,10 @@ func TestLaunchdPlistIsValidXML(t *testing.T) {
 		}
 	}
 	got := strings.Join(texts, "|")
-	for _, want := range []string{"/opt/summon|up|--hostname=a<b&c", "PATH|/bin:/x&y", "StandardErrorPath|/logs/summon.log"} {
+	if strings.Contains(plist, "PATH") {
+		t.Error("the service must not carry a PATH")
+	}
+	for _, want := range []string{"/opt/summon|up|--hostname=a<b&c", "StandardErrorPath|/logs/a&b/summon.log"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("plist lacks %q in %q", want, got)
 		}

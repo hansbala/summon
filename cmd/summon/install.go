@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"opensummon.com/summon/internal/mesh"
 )
@@ -47,9 +48,8 @@ WantedBy=default.target
 `
 }
 
-// launchdPlist returns a launch agent that runs "exe up args...". The agent
-// gets pathEnv as its PATH so that it can find the rex command.
-func launchdPlist(exe string, args []string, pathEnv, logPath string) string {
+// launchdPlist returns a launch agent that runs "exe up args...".
+func launchdPlist(exe string, args []string, logPath string) string {
 	esc := func(s string) string {
 		var b strings.Builder
 		xml.EscapeText(&b, []byte(s))
@@ -68,10 +68,6 @@ func launchdPlist(exe string, args []string, pathEnv, logPath string) string {
   <key>ProgramArguments</key>
   <array>
 ` + argv.String() + `  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>` + esc(pathEnv) + `</string>
-  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardErrorPath</key><string>` + esc(logPath) + `</string>
@@ -127,6 +123,20 @@ func cmdInstall(fs *flag.FlagSet) error {
 			upArgs = append(upArgs, "--"+fl.Name+"="+fl.Value.String())
 		}
 	})
+	if runtime.GOOS == "darwin" && f.rexSock == "" {
+		// Find the Rex socket now, with the PATH of the person installing,
+		// so that the service never has to search a PATH for rex.
+		if sock := rexSocketFinder("")(); sock != "" {
+			upArgs = append(upArgs, "--rex-socket="+sock)
+		} else {
+			fmt.Println("Note: couldn't find the Rex server's socket. If other machines can't reach this one, run install again with --rex-socket PATH.")
+		}
+	}
+	for _, a := range upArgs {
+		if strings.ContainsFunc(a, unicode.IsControl) {
+			return fmt.Errorf("flag value contains a control character: %q", a)
+		}
+	}
 	for _, dir := range []string{stateDir, filepath.Dir(path)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
@@ -148,7 +158,7 @@ func cmdInstall(fs *flag.FlagSet) error {
 			fmt.Println("Note: couldn't turn on lingering, so the service runs only while you are logged in.")
 		}
 	case "darwin":
-		plist := launchdPlist(exe, upArgs, os.Getenv("PATH"), filepath.Join(stateDir, "summon.log"))
+		plist := launchdPlist(exe, upArgs, filepath.Join(stateDir, "summon.log"))
 		if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
 			return err
 		}

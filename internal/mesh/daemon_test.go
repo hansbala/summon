@@ -201,6 +201,7 @@ func roundTrip(t *testing.T, sock, msg string) {
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(20 * time.Second))
+	msg = "GET /api/control HTTP/1.1\r\nHost: rex\r\n\r\n" + msg
 	fmt.Fprint(c, msg)
 	c.(*net.UnixConn).CloseWrite()
 	got, err := io.ReadAll(c)
@@ -325,4 +326,157 @@ type testLogWriter struct{ t *testing.T }
 func (w testLogWriter) Write(p []byte) (int, error) {
 	w.t.Log(strings.TrimSpace(string(p)))
 	return len(p), nil
+}
+
+// dialNode connects from one fake node to another's tailnet listener.
+func dialNode(t *testing.T, tn *fakeNet, from, to *fakeNode) net.Conn {
+	t.Helper()
+	waitFor(t, "listener", func() bool { tn.mu.Lock(); defer tn.mu.Unlock(); return to.ln != nil })
+	c, err := from.Dial(context.Background(), to.addr, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	return c
+}
+
+// exchange sends req and returns everything the other side sends back.
+func exchange(c net.Conn, req string) string {
+	io.WriteString(c, req)
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	}
+	got, _ := io.ReadAll(c)
+	return string(got)
+}
+
+const plainRequest = "GET /api/control HTTP/1.1\r\nHost: rex\r\nUpgrade: websocket\r\n\r\n"
+
+func TestOwnerDoesNotFollowASecondSignIn(t *testing.T) {
+	tn := newFakeNet()
+	rex, conns := echoRex(t)
+	dir := t.TempDir()
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	mine := tn.join("beta-summon", 1, "owner@example.com")
+	other := tn.join("gamma-summon", 2, "other@example.com")
+	d := startDaemon(t, node, rex, func(c *Config) { c.StateDir = dir })
+
+	if got := exchange(dialNode(t, tn, mine, node), plainRequest); got != plainRequest {
+		t.Fatalf("owner before the change got %q", got)
+	}
+	if fi, err := os.Stat(d.ownerPath()); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("owner file: %v, %v", fi, err)
+	}
+
+	// Someone else uses a later sign-in link: the node now belongs to them.
+	tn.mu.Lock()
+	node.self.UserID, node.self.Login = 2, "other@example.com"
+	tn.mu.Unlock()
+	waitFor(t, "owner check", func() bool { return d.Status().Problem != "" })
+
+	before := conns()
+	for name, from := range map[string]*fakeNode{"new owner": other, "old owner": mine} {
+		if got := exchange(dialNode(t, tn, from, node), plainRequest); got != "" {
+			t.Errorf("%s got %q after the owner changed", name, got)
+		}
+	}
+	if conns() != before {
+		t.Error("a caller reached Rex after the owner changed")
+	}
+	if st := d.Status(); st.Allowed != "" || len(st.Peers) != 0 {
+		t.Errorf("status after the change = %+v", st)
+	}
+	if exists(filepath.Join(d.peersDir(), "gamma.sock")) || exists(filepath.Join(d.peersDir(), "beta.sock")) {
+		t.Error("peer sockets remain after the owner changed")
+	}
+
+	// Signing back in as the recorded owner restores service.
+	tn.mu.Lock()
+	node.self.UserID, node.self.Login = 1, "owner@example.com"
+	tn.mu.Unlock()
+	waitFor(t, "recovery", func() bool { return d.Status().Problem == "" })
+	if got := exchange(dialNode(t, tn, mine, node), plainRequest); got != plainRequest {
+		t.Errorf("owner after recovery got %q", got)
+	}
+}
+
+func TestRecordedOwnerSurvivesRestartAndDamage(t *testing.T) {
+	tn := newFakeNet()
+	rex, conns := echoRex(t)
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "owner"), []byte(`{"user_id":1,"login":"owner@example.com"}`), 0o600)
+
+	// The node comes up signed in as someone other than the recorded owner.
+	node := tn.join("alpha-summon", 2, "other@example.com")
+	other := tn.join("gamma-summon", 2, "other@example.com")
+	d := startDaemon(t, node, rex, func(c *Config) { c.StateDir = dir })
+	if got := exchange(dialNode(t, tn, other, node), plainRequest); got != "" || conns() != 0 {
+		t.Errorf("a new account got %q past a recorded owner", got)
+	}
+	if !strings.Contains(d.Status().Problem, "owner@example.com") {
+		t.Errorf("problem = %q", d.Status().Problem)
+	}
+
+	// A damaged owner file admits nobody, not everybody.
+	dir2 := t.TempDir()
+	os.WriteFile(filepath.Join(dir2, "owner"), []byte("{"), 0o600)
+	node2 := tn.join("delta-summon", 2, "other@example.com")
+	d2 := startDaemon(t, node2, rex, func(c *Config) { c.StateDir = dir2 })
+	if got := exchange(dialNode(t, tn, other, node2), plainRequest); got != "" || conns() != 0 {
+		t.Errorf("a caller got %q past a damaged owner file", got)
+	}
+	if !strings.Contains(d2.Status().Problem, "damaged") {
+		t.Errorf("problem = %q", d2.Status().Problem)
+	}
+}
+
+func TestBrowserRequestsAreRefused(t *testing.T) {
+	tn := newFakeNet()
+	rex, conns := echoRex(t)
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	mine := tn.join("beta-summon", 1, "owner@example.com")
+	d := startDaemon(t, node, rex, nil)
+
+	refused := map[string]string{
+		"websocket from a page": "GET /api/control HTTP/1.1\r\nHost: alpha-summon.test.ts.net\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\n\r\n",
+		"dns rebinding":         "GET /api/control HTTP/1.1\r\nHost: evil.example\r\nORIGIN : http://evil.example\r\n\r\n",
+		"bare line feeds":       "GET /api/control HTTP/1.1\nHost: x\norigin: null\n\n",
+		"fetch metadata only":   "POST /api/control HTTP/1.1\r\nHost: x\r\nSec-Fetch-Site: cross-site\r\n\r\n{}",
+		"not http":              "\x16\x03\x01 a TLS hello or anything else",
+		"headers never end":     "GET / HTTP/1.1\r\n" + strings.Repeat("X-Pad: "+strings.Repeat("a", 1000)+"\r\n", 80),
+	}
+	for name, req := range refused {
+		got := exchange(dialNode(t, tn, mine, node), req)
+		if strings.Contains(got, "Host:") || strings.Contains(got, "X-Pad") || strings.Contains(got, "TLS") {
+			t.Errorf("%s: the request reached Rex: %q", name, got)
+		}
+	}
+	if conns() != 0 {
+		t.Errorf("Rex saw %d connections from refused requests", conns())
+	}
+	if got := exchange(dialNode(t, tn, mine, node), refused["websocket from a page"]); !strings.HasPrefix(got, "HTTP/1.1 403 ") {
+		t.Errorf("a page's request got %q, want a 403", got)
+	}
+
+	// A normal client is forwarded byte for byte, including what follows the
+	// headers and a header that merely mentions an origin.
+	for _, req := range []string{
+		plainRequest + "frame bytes \x00\x01 sent right after the handshake",
+		"GET /api/data HTTP/1.1\nHost: rex\nX-Origin-Note: Origin: x\n\nbody",
+	} {
+		if got := exchange(dialNode(t, tn, mine, node), req); got != req {
+			t.Errorf("client request came back as %q, want %q", got, req)
+		}
+	}
+	if st := d.Status(); st.Accepted != 2 || st.Rejected != int64(len(refused))+1 {
+		t.Errorf("status = %+v", st)
+	}
+}
+
+func TestRedactLinks(t *testing.T) {
+	got := redactLinks(`To start, go to: https://login.example.com/a/1234abcd and "http://x/y?z=1" done`)
+	if strings.Contains(got, "1234abcd") || strings.Contains(got, "http") || !strings.HasSuffix(got, " done") {
+		t.Errorf("redactLinks = %q", got)
+	}
 }
