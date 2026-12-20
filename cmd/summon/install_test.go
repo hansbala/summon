@@ -1,0 +1,41 @@
+package main
+
+import (
+	"encoding/xml"
+	"io"
+	"strings"
+	"testing"
+)
+
+func TestSystemdUnitQuotesArguments(t *testing.T) {
+	unit := systemdUnit("/opt/my tools/summon", []string{"--state-dir", "/data/50%/s", `--hostname=a"b$c\d`})
+	want := `ExecStart="/opt/my tools/summon" up "--state-dir" "/data/50%%/s" "--hostname=a\"b$$c\\d"` + "\n"
+	if !strings.Contains(unit, want) {
+		t.Errorf("unit lacks %q:\n%s", want, unit)
+	}
+}
+
+func TestLaunchdPlistIsValidXML(t *testing.T) {
+	plist := launchdPlist("/opt/summon", []string{"--hostname=a<b&c"}, "/bin:/x&y", "/logs/summon.log")
+	var texts []string
+	dec := xml.NewDecoder(strings.NewReader(plist))
+	dec.Strict = true
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("plist isn't valid XML: %v\n%s", err, plist)
+		}
+		if c, ok := tok.(xml.CharData); ok && strings.TrimSpace(string(c)) != "" {
+			texts = append(texts, string(c))
+		}
+	}
+	got := strings.Join(texts, "|")
+	for _, want := range []string{"/opt/summon|up|--hostname=a<b&c", "PATH|/bin:/x&y", "StandardErrorPath|/logs/summon.log"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("plist lacks %q in %q", want, got)
+		}
+	}
+}
