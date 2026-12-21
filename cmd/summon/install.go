@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -76,6 +77,23 @@ func launchdPlist(exe string, args []string, logPath string) string {
 `
 }
 
+var cellarRE = regexp.MustCompile(`^(.*)/Cellar/([^/]+)/[^/]+/bin/([^/]+)$`)
+
+// stableExecutable returns the path a service should run. Homebrew keeps each
+// version in its own folder and deletes it on upgrade, so a service that
+// named that folder would stop working. Homebrew's "opt" path always leads to
+// the installed version.
+func stableExecutable(exe string, exists func(string) bool) string {
+	m := cellarRE.FindStringSubmatch(exe)
+	if m == nil {
+		return exe
+	}
+	if opt := filepath.Join(m[1], "opt", m[2], "bin", m[3]); exists(opt) {
+		return opt
+	}
+	return exe
+}
+
 func servicePath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -111,6 +129,7 @@ func cmdInstall(fs *flag.FlagSet) error {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
+	exe = stableExecutable(exe, func(p string) bool { _, err := os.Stat(p); return err == nil })
 	stateDir, err := filepath.Abs(f.stateDir)
 	if err != nil {
 		return err

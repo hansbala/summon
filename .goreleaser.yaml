@@ -44,3 +44,29 @@ changelog:
 release:
   # A tag such as v1.2.0-rc.1 is published as a prerelease.
   prerelease: auto
+
+brews:
+  - name: summon
+    repository:
+      owner: hansbala
+      name: homebrew-tap
+      branch: master
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/hansbala/summon"
+    description: "Connect your machines' Rex servers over your own Tailscale mesh"
+    license: "MIT"
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    # The tap is public. While this repository is private the formula would
+    # point at downloads nobody can fetch, so the workflow sets SKIP_TAP.
+    # Prereleases are never published to the tap.
+    skip_upload: '{{ if eq .Env.SKIP_TAP "true" }}true{{ else }}auto{{ end }}'
+    install: |
+      bin.install "summon"
+    test: |
+      system "#{bin}/summon", "--version"
+    caveats: |
+      To start Summon now and at every boot, and to restart it after an upgrade:
+        summon install

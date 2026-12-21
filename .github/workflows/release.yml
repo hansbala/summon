@@ -31,6 +31,11 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Lets GoReleaser push the formula to hansbala/homebrew-tap. The tap
+          # is public, so nothing goes to it while this repository is
+          # private: the upload is skipped and the token is withheld.
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ !github.event.repository.private && secrets.HOMEBREW_TAP_GITHUB_TOKEN || '' }}
+          SKIP_TAP: ${{ github.event.repository.private }}
       # Lets anyone check that an archive was built by this workflow from this
       # commit: gh attestation verify FILE -R OWNER/REPO. GitHub offers this
       # for public repositories, so it is skipped while the repository is private.

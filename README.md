@@ -35,7 +35,13 @@ Tailscale.
 
 You need Rex on each machine and a Tailscale account.
 
-Download the latest release for this machine and put it on your `PATH`:
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew install hansbala/tap/summon
+```
+
+Or download the latest release for this machine and put it on your `PATH`:
 
 ```sh
 os=$(uname -s | tr A-Z a-z)
@@ -217,8 +223,9 @@ repository instead of a public issue.
 
 ## Updating and removing
 
-To update, replace the binary with a newer release and run `summon install`
-again. It restarts the daemon on the new version and keeps the sign-in.
+To update, run `brew upgrade summon` or replace the binary with a newer
+release, then run `summon install` again. It restarts the daemon on the new
+version and keeps the sign-in.
 `summon status` tells you when the daemon is older than the command.
 
 `summon uninstall` stops and removes the service. Delete

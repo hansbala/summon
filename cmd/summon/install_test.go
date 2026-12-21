@@ -56,3 +56,23 @@ func TestSocketFromEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestStableExecutable(t *testing.T) {
+	yes := func(string) bool { return true }
+	no := func(string) bool { return false }
+	for _, tt := range []struct {
+		exe    string
+		exists func(string) bool
+		want   string
+	}{
+		{"/opt/homebrew/Cellar/summon/0.1.0/bin/summon", yes, "/opt/homebrew/opt/summon/bin/summon"},
+		{"/home/linuxbrew/.linuxbrew/Cellar/summon/1.2.3/bin/summon", yes, "/home/linuxbrew/.linuxbrew/opt/summon/bin/summon"},
+		{"/opt/homebrew/Cellar/summon/0.1.0/bin/summon", no, "/opt/homebrew/Cellar/summon/0.1.0/bin/summon"},
+		{"/home/a/.local/bin/summon", yes, "/home/a/.local/bin/summon"},
+		{"/data/Cellar/notes/summon", yes, "/data/Cellar/notes/summon"},
+	} {
+		if got := stableExecutable(tt.exe, tt.exists); got != tt.want {
+			t.Errorf("stableExecutable(%q) = %q, want %q", tt.exe, got, tt.want)
+		}
+	}
+}
