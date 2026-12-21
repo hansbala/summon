@@ -28,6 +28,7 @@ type Config struct {
 	Suffix     string        // nodes named *Suffix are peers
 	AllowLogin string        // admit this login instead of the node's owner
 	Poll       time.Duration // how often to look for peers
+	Version    string        // reported by Status
 	Log        *slog.Logger
 }
 
@@ -459,6 +460,7 @@ func (d *Daemon) closePeers() {
 
 // Status is what "summon status" reports.
 type Status struct {
+	Version   string       `json:"version,omitempty"` // the running daemon's version
 	Self      Self         `json:"self"`
 	Allowed   string       `json:"allowed"`           // who may connect inbound
 	Problem   string       `json:"problem,omitempty"` // why nobody may connect
@@ -484,6 +486,7 @@ func (d *Daemon) Status() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := Status{
+		Version:   d.cfg.Version,
 		Self:      d.self,
 		Allowed:   d.cfg.AllowLogin,
 		RexSocket: d.cfg.RexSocket(),

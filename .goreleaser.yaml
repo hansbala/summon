@@ -1,0 +1,46 @@
+# Builds and publishes a release when a version tag is pushed.
+# Try it locally with: goreleaser release --snapshot --clean
+version: 2
+
+builds:
+  - id: summon
+    main: ./cmd/summon
+    binary: summon
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Version }}
+      - -X main.commit={{ .FullCommit }}
+      - -X main.date={{ .CommitDate }}
+    # Same sources, same binary: timestamps come from the commit.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: summon
+    formats: [tar.gz]
+    # No version in the name, so releases/latest/download/NAME is a stable URL.
+    name_template: "summon_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-dev"
+
+changelog:
+  use: github
+  filters:
+    exclude:
+      - "^Merge "
+
+release:
+  # A tag such as v1.2.0-rc.1 is published as a prerelease.
+  prerelease: auto

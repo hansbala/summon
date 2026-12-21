@@ -80,6 +80,12 @@ Most people run "summon install" instead, which keeps the daemon running.` + dae
 		flags: upFlagSet, run: cmdUp,
 	},
 	{
+		name: "version", group: "Other",
+		short: "Print version information",
+		long:  "Print the version of summon, the commit it was built from, and when.",
+		run:   cmdVersion,
+	},
+	{
 		name: "help", group: "Other", args: "[command]",
 		short: "Help about any command",
 		long:  "Show help for summon or for one of its commands.",
@@ -218,6 +224,7 @@ func cmdUp(*flag.FlagSet) error {
 		Port:       f.port,
 		Suffix:     f.suffix,
 		AllowLogin: f.allow,
+		Version:    shortVersion(),
 		Log:        log,
 	}, network)
 	if err := d.Run(ctx); err != nil && ctx.Err() == nil {
@@ -256,6 +263,12 @@ func cmdStatus(*flag.FlagSet) error {
 	}
 
 	fmt.Printf("Node:     %s (%s)\n", orDash(st.Self.Name), st.Self.State)
+	if st.Version != "" {
+		fmt.Printf("Version:  %s\n", st.Version)
+		if mine := shortVersion(); mine != st.Version {
+			fmt.Printf("          this summon command is %s; run \"summon install\" to restart the daemon on it\n", mine)
+		}
+	}
 	if st.Self.AuthURL != "" && st.Self.State != "Running" {
 		fmt.Printf("Sign in:  %s\n", st.Self.AuthURL)
 	}

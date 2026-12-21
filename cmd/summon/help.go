@@ -54,7 +54,7 @@ func printHelp(w *os.File) {
 			}
 		}
 	}
-	fmt.Fprintf(w, "\n%s\n  -h, --help  help for summon\n", heading(w, "Options:"))
+	fmt.Fprintf(w, "\n%s\n  -h, --help  help for summon\n  --version   print version information\n", heading(w, "Options:"))
 	fmt.Fprint(w, "\nRun \"summon COMMAND --help\" for more about a command.\n")
 }
 
@@ -112,6 +112,8 @@ func dispatch(args []string) int {
 	case "-h", "--help":
 		printHelp(os.Stdout)
 		return 0
+	case "--version":
+		name = "version"
 	case "help":
 		if len(rest) == 0 {
 			printHelp(os.Stdout)
