@@ -31,6 +31,10 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Release the tag that was pushed. Without this, a commit with two
+          # tags (v1.0.0-rc.1 and v1.0.0) is released as whichever GoReleaser
+          # picks.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
           # Lets GoReleaser push the formula to hansbala/homebrew-tap. The tap
           # is public, so nothing goes to it while this repository is
           # private: the upload is skipped and the token is withheld.
