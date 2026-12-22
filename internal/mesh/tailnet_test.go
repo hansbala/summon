@@ -42,7 +42,7 @@ func startTailnet(t *testing.T, sameUser bool) (controlURL string) {
 
 func joinTailnet(t *testing.T, controlURL, hostname string) *Tailnet {
 	t.Helper()
-	m, err := NewTailnet(TailnetOptions{Dir: t.TempDir(), Hostname: hostname, ControlURL: controlURL, Ephemeral: true})
+	m, err := NewTailnet(TailnetOptions{Dir: tempDir(t), Hostname: hostname, ControlURL: controlURL, Ephemeral: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestRexThroughTailnet(t *testing.T) {
 		}
 	}
 
-	dir := t.TempDir()
+	dir := tempDir(t)
 	sock := filepath.Join(dir, "rex.sock")
 	server := exec.Command("rex", "server", "run", "--listen", "unix://"+sock,
 		"--state-dir", filepath.Join(dir, "state"), "--restore=false", "--config", os.DevNull)

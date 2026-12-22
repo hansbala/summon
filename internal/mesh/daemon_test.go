@@ -135,7 +135,7 @@ func (m *fakeNode) Close() error { return nil }
 // echoRex is a stand-in Rex server: it echoes bytes and counts connections.
 func echoRex(t *testing.T) (path string, conns func() int) {
 	t.Helper()
-	path = filepath.Join(t.TempDir(), "rex.sock")
+	path = filepath.Join(tempDir(t), "rex.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func echoRex(t *testing.T) (path string, conns func() int) {
 func startDaemon(t *testing.T, mesh Network, rexSocket string, mod func(*Config)) *Daemon {
 	t.Helper()
 	cfg := Config{
-		StateDir:  t.TempDir(),
+		StateDir:  tempDir(t),
 		RexSocket: func() string { return rexSocket },
 		Port:      80,
 		Suffix:    "-summon",
@@ -305,7 +305,7 @@ func TestPeerLeavesAndIgnoredNames(t *testing.T) {
 func TestRestartCleansUpAndLocks(t *testing.T) {
 	tn := newFakeNet()
 	rex, _ := echoRex(t)
-	dir := t.TempDir()
+	dir := tempDir(t)
 	os.MkdirAll(filepath.Join(dir, "peers"), 0o700)
 	stale := filepath.Join(dir, "peers", "ghost.sock")
 	os.WriteFile(stale, nil, 0o600)
@@ -361,7 +361,7 @@ const plainRequest = "GET /api/control HTTP/1.1\r\nHost: rex\r\nUpgrade: websock
 func TestOwnerDoesNotFollowASecondSignIn(t *testing.T) {
 	tn := newFakeNet()
 	rex, conns := echoRex(t)
-	dir := t.TempDir()
+	dir := tempDir(t)
 	node := tn.join("alpha-summon", 1, "owner@example.com")
 	mine := tn.join("beta-summon", 1, "owner@example.com")
 	other := tn.join("gamma-summon", 2, "other@example.com")
@@ -409,7 +409,7 @@ func TestOwnerDoesNotFollowASecondSignIn(t *testing.T) {
 func TestRecordedOwnerSurvivesRestartAndDamage(t *testing.T) {
 	tn := newFakeNet()
 	rex, conns := echoRex(t)
-	dir := t.TempDir()
+	dir := tempDir(t)
 	os.WriteFile(filepath.Join(dir, "owner"), []byte(`{"user_id":1,"login":"owner@example.com"}`), 0o600)
 
 	// The node comes up signed in as someone other than the recorded owner.
@@ -424,7 +424,7 @@ func TestRecordedOwnerSurvivesRestartAndDamage(t *testing.T) {
 	}
 
 	// A damaged owner file admits nobody, not everybody.
-	dir2 := t.TempDir()
+	dir2 := tempDir(t)
 	os.WriteFile(filepath.Join(dir2, "owner"), []byte("{"), 0o600)
 	node2 := tn.join("delta-summon", 2, "other@example.com")
 	d2 := startDaemon(t, node2, rex, func(c *Config) { c.StateDir = dir2 })
@@ -511,7 +511,7 @@ func TestStuckNodeFailsFastThenExits(t *testing.T) {
 	startDaemon(t, tn.join("beta-summon", 1, "owner@example.com"), rex, nil)
 	var logs logBuffer
 	d := NewDaemon(Config{
-		StateDir: t.TempDir(), RexSocket: func() string { return rex }, Port: 80, Suffix: "-summon",
+		StateDir: tempDir(t), RexSocket: func() string { return rex }, Port: 80, Suffix: "-summon",
 		Poll: 20 * time.Millisecond, StuckAfter: 300 * time.Millisecond,
 		Log: slog.New(slog.NewTextHandler(&logs, nil)),
 	}, node)
@@ -656,4 +656,17 @@ func TestImportantLine(t *testing.T) {
 	if importantLine("magicsock: disco: node [abc] now using 1.2.3.4:41641") {
 		t.Error("routine lines would be kept")
 	}
+}
+
+// tempDir returns a new directory with a short path. Unix socket paths are
+// limited to about 100 bytes, and the default temporary directory on macOS
+// uses most of that before a test adds anything.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "sm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
 }
