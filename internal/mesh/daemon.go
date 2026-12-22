@@ -28,6 +28,8 @@ type Config struct {
 	Suffix     string        // nodes named *Suffix are peers
 	AllowLogin string        // admit this login instead of the node's owner
 	Poll       time.Duration // how often to look for peers
+	StuckAfter time.Duration // give up once the node hasn't answered for this long
+	MaxInbound int           // most inbound connections at once
 	Version    string        // reported by Status
 	Log        *slog.Logger
 }
@@ -44,7 +46,41 @@ type Daemon struct {
 	ownerErr error                // why nobody is admitted, if the owner check failed
 	peers    map[string]*peerSock // by name without the suffix
 
+	failures     int       // consecutive failed status lookups
+	firstFailure time.Time // when the current run of failures began
+	unhealthy    atomic.Bool
+
+	inbound      chan struct{} // one slot per inbound connection in progress
+	rejectLog    throttle
+	unhealthyLog throttle
+
 	accepted, rejected, outbound atomic.Int64
+}
+
+// ErrStuck is returned by Run when the embedded Tailscale node has stopped
+// answering. The process should exit so that its service manager starts a
+// fresh one: a node in this state does not recover by itself.
+var ErrStuck = errors.New("the embedded Tailscale node stopped responding")
+
+// throttle limits how often one kind of line is logged, so that a caller who
+// is refused over and over can't fill the log.
+type throttle struct {
+	mu         sync.Mutex
+	last       time.Time
+	suppressed int
+}
+
+// allow reports whether to log now, and how many lines were skipped since
+// the last one that was logged.
+func (t *throttle) allow(every time.Duration) (ok bool, skipped int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now := time.Now(); t.last.IsZero() || now.Sub(t.last) >= every {
+		skipped, t.suppressed, t.last = t.suppressed, 0, now
+		return true, skipped
+	}
+	t.suppressed++
+	return false, 0
 }
 
 type peerSock struct {
@@ -62,7 +98,14 @@ func NewDaemon(cfg Config, network Network) *Daemon {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Daemon{cfg: cfg, network: network, log: cfg.Log, peers: map[string]*peerSock{}}
+	if cfg.StuckAfter == 0 {
+		cfg.StuckAfter = time.Minute
+	}
+	if cfg.MaxInbound == 0 {
+		cfg.MaxInbound = 256
+	}
+	return &Daemon{cfg: cfg, network: network, log: cfg.Log, peers: map[string]*peerSock{},
+		inbound: make(chan struct{}, cfg.MaxInbound)}
 }
 
 // PeersDir is where the daemon keeps one socket per peer.
@@ -143,7 +186,7 @@ func (d *Daemon) admitLocked(id Identity) error {
 }
 
 // Run serves until ctx ends. It returns an error if another daemon already
-// uses the state directory.
+// uses the state directory, and ErrStuck if the node stops answering.
 func (d *Daemon) Run(ctx context.Context) error {
 	if err := os.MkdirAll(d.peersDir(), 0o700); err != nil {
 		return err
@@ -189,7 +232,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	t := time.NewTicker(d.cfg.Poll)
 	defer t.Stop()
 	for {
-		d.discover(ctx)
+		if err := d.discover(ctx); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -261,8 +306,28 @@ func (d *Daemon) acceptInbound(ctx context.Context, ln net.Listener) {
 			}
 			return
 		}
-		go d.handleInbound(ctx, c)
+		select {
+		case d.inbound <- struct{}{}:
+			go func() {
+				defer func() { <-d.inbound }()
+				d.handleInbound(ctx, c)
+			}()
+		default:
+			// Nobody has been identified yet, so this limit also bounds
+			// what a device that will be refused can cost.
+			d.reject(c, Identity{}, fmt.Errorf("already serving %d connections", d.cfg.MaxInbound))
+		}
 	}
+}
+
+// reject closes c, counts it, and logs why, at most once a second.
+func (d *Daemon) reject(c net.Conn, id Identity, reason error) {
+	d.rejected.Add(1)
+	if ok, skipped := d.rejectLog.allow(time.Second); ok {
+		d.log.Warn("rejected", "remote", c.RemoteAddr().String(), "node", id.Node, "login", id.Login,
+			"reason", reason, "not_logged", skipped)
+	}
+	c.Close()
 }
 
 func (d *Daemon) handleInbound(ctx context.Context, c net.Conn) {
@@ -285,9 +350,7 @@ func (d *Daemon) handleInbound(ctx context.Context, c net.Conn) {
 		}
 	}
 	if err != nil {
-		d.rejected.Add(1)
-		d.log.Warn("rejected", "remote", remote, "node", id.Node, "login", id.Login, "reason", err)
-		c.Close()
+		d.reject(c, id, err)
 		return
 	}
 	path := d.cfg.RexSocket()
@@ -303,9 +366,12 @@ func (d *Daemon) handleInbound(ctx context.Context, c net.Conn) {
 		rex.Close()
 		return
 	}
-	d.accepted.Add(1)
-	d.log.Info("accepted", "node", id.Node, "login", id.Login)
-	proxy(c, rex)
+	n := d.accepted.Add(1)
+	d.log.Info("accepted", "conn", n, "node", id.Node, "login", id.Login)
+	start := time.Now()
+	st := proxy(c, rex)
+	d.log.Info("closed", "conn", n, "node", id.Node, "after", time.Since(start).Round(time.Millisecond),
+		"ended_by", st.endedBy("caller", "rex"), "bytes_in", st.aToB+int64(len(head)), "bytes_out", st.bToA, "err", st.errString())
 }
 
 const (
@@ -377,16 +443,35 @@ var peerNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 // discover makes the peer sockets match the tailnet's current peers. An
 // offline peer keeps its socket; a peer that left the tailnet loses it.
-func (d *Daemon) discover(ctx context.Context) {
+//
+// It returns ErrStuck once the node has not answered for cfg.StuckAfter.
+func (d *Daemon) discover(ctx context.Context) error {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	self, peers, err := d.network.Status(sctx)
 	cancel()
-	if err != nil {
-		d.log.Warn("peer lookup failed", "err", err)
-		return
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil // shutting down
+		}
+		if d.failures++; d.failures == 1 {
+			d.firstFailure = time.Now()
+		}
+		// One slow answer is not a stuck node. Two in a row is enough to
+		// stop handing it new connections, which would only hang.
+		d.unhealthy.Store(d.failures >= 2)
+		d.log.Warn("peer lookup failed", "err", err, "failures", d.failures)
+		if d.failures >= 4 && time.Since(d.firstFailure) >= d.cfg.StuckAfter {
+			return ErrStuck
+		}
+		return nil
+	}
+	if d.failures > 0 {
+		d.log.Info("peer lookup works again", "after_failures", d.failures)
+	}
+	d.failures = 0
+	d.unhealthy.Store(false)
 	d.setSelfLocked(self)
 
 	seen := map[string]bool{}
@@ -425,6 +510,7 @@ func (d *Daemon) discover(ctx context.Context) {
 			d.log.Info("peer left the tailnet", "peer", name)
 		}
 	}
+	return nil
 }
 
 func (d *Daemon) acceptOutbound(ctx context.Context, ps *peerSock) {
@@ -433,18 +519,55 @@ func (d *Daemon) acceptOutbound(ctx context.Context, ps *peerSock) {
 		if err != nil {
 			return
 		}
+		if d.unhealthy.Load() {
+			// Fail at once so that Rex can report it and try again,
+			// instead of waiting on a node that isn't answering.
+			if ok, skipped := d.unhealthyLog.allow(10 * time.Second); ok {
+				d.log.Warn("refusing local connections while the node isn't answering", "peer", ps.name, "not_logged", skipped)
+			}
+			c.Close()
+			continue
+		}
 		go func() {
-			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			remote, err := d.network.Dial(dctx, ps.peer.Load().Addr, d.cfg.Port)
-			cancel()
+			remote, err := d.dial(ctx, ps.peer.Load().Addr)
 			if err != nil {
 				d.log.Warn("peer not reachable", "peer", ps.name, "err", err)
 				c.Close()
 				return
 			}
-			d.outbound.Add(1)
-			proxy(c, remote)
+			n := d.outbound.Add(1)
+			start := time.Now()
+			st := proxy(c, remote)
+			d.log.Info("closed", "out", n, "peer", ps.name, "after", time.Since(start).Round(time.Millisecond),
+				"ended_by", st.endedBy("local", "peer"), "bytes_out", st.aToB, "bytes_in", st.bToA, "err", st.errString())
 		}()
+	}
+}
+
+// dial connects to a peer's daemon, giving up after ten seconds even if the
+// node ignores the deadline.
+func (d *Daemon) dial(ctx context.Context, addr string) (net.Conn, error) {
+	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	type result struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		c, err := d.network.Dial(dctx, addr, d.cfg.Port)
+		ch <- result{c, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.c, r.err
+	case <-dctx.Done():
+		go func() {
+			if r := <-ch; r.c != nil {
+				r.c.Close()
+			}
+		}()
+		return nil, dctx.Err()
 	}
 }
 
@@ -467,6 +590,7 @@ type Status struct {
 	RexSocket string       `json:"rex_socket"`
 	Port      int          `json:"port"`
 	Peers     []PeerStatus `json:"peers"`
+	Unhealthy bool         `json:"unhealthy,omitempty"` // the node isn't answering
 	Accepted  int64        `json:"inbound_accepted"`
 	Rejected  int64        `json:"inbound_rejected"`
 	Outbound  int64        `json:"outbound_connections"`
@@ -492,6 +616,7 @@ func (d *Daemon) Status() Status {
 		RexSocket: d.cfg.RexSocket(),
 		Port:      d.cfg.Port,
 		Peers:     []PeerStatus{},
+		Unhealthy: d.unhealthy.Load(),
 		Accepted:  d.accepted.Load(),
 		Rejected:  d.rejected.Load(),
 		Outbound:  d.outbound.Load(),

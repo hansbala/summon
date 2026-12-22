@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,12 +54,13 @@ type fakeNet struct {
 }
 
 type fakeNode struct {
-	net  *fakeNet
-	self Self
-	id   Identity
-	addr string // fake tailnet IP
-	ln   net.Listener
-	gone bool
+	net       *fakeNet
+	self      Self
+	id        Identity
+	addr      string // fake tailnet IP
+	ln        net.Listener
+	gone      bool
+	statusErr error // what Status fails with, as a stuck node would
 }
 
 func newFakeNet() *fakeNet {
@@ -115,6 +117,9 @@ func (m *fakeNode) WhoIs(ctx context.Context, remote string) (Identity, error) {
 func (m *fakeNode) Status(ctx context.Context) (Self, []Peer, error) {
 	m.net.mu.Lock()
 	defer m.net.mu.Unlock()
+	if m.statusErr != nil {
+		return Self{}, nil, m.statusErr
+	}
 	var peers []Peer
 	for _, p := range m.net.nodes {
 		if p != m && !p.gone {
@@ -478,5 +483,177 @@ func TestRedactLinks(t *testing.T) {
 	got := redactLinks(`To start, go to: https://login.example.com/a/1234abcd and "http://x/y?z=1" done`)
 	if strings.Contains(got, "1234abcd") || strings.Contains(got, "http") || !strings.HasSuffix(got, " done") {
 		t.Errorf("redactLinks = %q", got)
+	}
+}
+
+// logBuffer collects a daemon's log for a test to read.
+type logBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestStuckNodeFailsFastThenExits(t *testing.T) {
+	tn := newFakeNet()
+	rex, _ := echoRex(t)
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	startDaemon(t, tn.join("beta-summon", 1, "owner@example.com"), rex, nil)
+	var logs logBuffer
+	d := NewDaemon(Config{
+		StateDir: t.TempDir(), RexSocket: func() string { return rex }, Port: 80, Suffix: "-summon",
+		Poll: 20 * time.Millisecond, StuckAfter: 300 * time.Millisecond,
+		Log: slog.New(slog.NewTextHandler(&logs, nil)),
+	}, node)
+	done := make(chan error, 1)
+	go func() { done <- d.Run(context.Background()) }()
+	sock := filepath.Join(d.peersDir(), "beta.sock")
+	waitFor(t, "peer socket", func() bool { return exists(sock) })
+	roundTrip(t, sock, "while healthy")
+
+	// The node stops answering, as a deadlocked one does.
+	tn.mu.Lock()
+	node.statusErr = context.DeadlineExceeded
+	tn.mu.Unlock()
+	waitFor(t, "unhealthy", func() bool { return d.Status().Unhealthy })
+
+	// Local connections are refused at once instead of left hanging.
+	start := time.Now()
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if got, _ := io.ReadAll(c); len(got) != 0 || time.Since(start) > time.Second {
+		t.Errorf("connection to a stuck daemon returned %q after %v, want a quick close", got, time.Since(start))
+	}
+	c.Close()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrStuck) {
+			t.Fatalf("Run returned %v, want ErrStuck", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon kept running with a node that never answers")
+	}
+	if exists(sock) || exists(d.controlPath()) {
+		t.Error("sockets were left behind")
+	}
+	if !strings.Contains(logs.String(), "refusing local connections") {
+		t.Errorf("log doesn't say connections were refused:\n%s", logs.String())
+	}
+}
+
+func TestOneSlowAnswerIsNotStuck(t *testing.T) {
+	tn := newFakeNet()
+	rex, _ := echoRex(t)
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	startDaemon(t, tn.join("beta-summon", 1, "owner@example.com"), rex, nil)
+	d := startDaemon(t, node, rex, func(c *Config) { c.StuckAfter = 150 * time.Millisecond })
+	sock := filepath.Join(d.peersDir(), "beta.sock")
+	waitFor(t, "peer socket", func() bool { return exists(sock) })
+
+	for i := 0; i < 3; i++ {
+		tn.mu.Lock()
+		node.statusErr = context.DeadlineExceeded
+		tn.mu.Unlock()
+		waitFor(t, "unhealthy", func() bool { return d.Status().Unhealthy })
+		tn.mu.Lock()
+		node.statusErr = nil
+		tn.mu.Unlock()
+		waitFor(t, "healthy", func() bool { return !d.Status().Unhealthy })
+	}
+	time.Sleep(300 * time.Millisecond) // well past StuckAfter since the first failure
+	roundTrip(t, sock, "after recovering")
+}
+
+func TestInboundConnectionsAreCapped(t *testing.T) {
+	tn := newFakeNet()
+	rex, conns := echoRex(t)
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	mine := tn.join("beta-summon", 1, "owner@example.com")
+	d := startDaemon(t, node, rex, func(c *Config) { c.MaxInbound = 2 })
+
+	// Two callers that never finish their request hold both slots.
+	a, b := dialNode(t, tn, mine, node), dialNode(t, tn, mine, node)
+	io.WriteString(a, "GET / HTTP/1.1\r\n")
+	io.WriteString(b, "GET / HTTP/1.1\r\n")
+	time.Sleep(100 * time.Millisecond)
+
+	if got := exchange(dialNode(t, tn, mine, node), plainRequest); got != "" {
+		t.Errorf("a third connection got %q, want to be turned away", got)
+	}
+	if st := d.Status(); st.Rejected != 1 || conns() != 0 {
+		t.Errorf("rejected=%d rex conns=%d", st.Rejected, conns())
+	}
+
+	// A slot frees up when a caller goes away.
+	a.Close()
+	waitFor(t, "free slot", func() bool { return len(d.inbound) == 1 })
+	if got := exchange(dialNode(t, tn, mine, node), plainRequest); got != plainRequest {
+		t.Errorf("after a slot freed, got %q", got)
+	}
+}
+
+func TestConnectionEndIsLogged(t *testing.T) {
+	tn := newFakeNet()
+	rex, _ := echoRex(t)
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	mine := tn.join("beta-summon", 1, "owner@example.com")
+	var logs logBuffer
+	d := startDaemon(t, node, rex, func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
+
+	req := plainRequest + "12345"
+	if got := exchange(dialNode(t, tn, mine, node), req); got != req {
+		t.Fatalf("got %q", got)
+	}
+	waitFor(t, "closed line", func() bool { return strings.Contains(logs.String(), "msg=closed") })
+	var line string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "msg=closed") {
+			line = l
+		}
+	}
+	for _, want := range []string{"conn=1", "node=beta-summon", "ended_by=caller", fmt.Sprintf("bytes_in=%d", len(req)), fmt.Sprintf("bytes_out=%d", len(req))} {
+		if !strings.Contains(line, want) {
+			t.Errorf("closed line lacks %s: %s", want, line)
+		}
+	}
+	_ = d
+}
+
+func TestRejectionsDontFloodTheLog(t *testing.T) {
+	tn := newFakeNet()
+	rex, _ := echoRex(t)
+	node := tn.join("alpha-summon", 1, "owner@example.com")
+	other := tn.join("gamma", 2, "other@example.com")
+	var logs logBuffer
+	d := startDaemon(t, node, rex, func(c *Config) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
+	for i := 0; i < 30; i++ {
+		exchange(dialNode(t, tn, other, node), plainRequest)
+	}
+	waitFor(t, "rejections", func() bool { return d.Status().Rejected == 30 })
+	if n := strings.Count(logs.String(), "msg=rejected"); n < 1 || n > 5 {
+		t.Errorf("30 rejections wrote %d log lines, want a few", n)
+	}
+}
+
+func TestImportantLine(t *testing.T) {
+	if !importantLine("ipnlocal watchdog goroutine stacks:\ngoroutine 1 [running]:") {
+		t.Error("the deadlock report would be dropped")
+	}
+	if importantLine("magicsock: disco: node [abc] now using 1.2.3.4:41641") {
+		t.Error("routine lines would be kept")
 	}
 }

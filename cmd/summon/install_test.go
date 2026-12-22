@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/xml"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -74,5 +76,65 @@ func TestStableExecutable(t *testing.T) {
 		if got := stableExecutable(tt.exe, tt.exists); got != tt.want {
 			t.Errorf("stableExecutable(%q) = %q, want %q", tt.exe, got, tt.want)
 		}
+	}
+}
+
+func TestRotateFD(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "summon.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fd := int(f.Fd())
+
+	f.WriteString("old line\n")
+	if rotateFD(fd, path, 100) {
+		t.Fatal("rotated a file under the limit")
+	}
+	f.WriteString(strings.Repeat("x", 200) + "\n")
+	if !rotateFD(fd, path, 100) {
+		t.Fatal("didn't rotate a file over the limit")
+	}
+	f.WriteString("new line\n") // same descriptor, as a crash report would use
+
+	old, _ := os.ReadFile(path + ".1")
+	cur, _ := os.ReadFile(path)
+	if !strings.HasPrefix(string(old), "old line\n") || string(cur) != "new line\n" {
+		t.Errorf("after rotation: .1 starts %q, current is %q", string(old)[:min(len(old), 20)], cur)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("new log mode = %v", fi.Mode().Perm())
+	}
+
+	// A descriptor on some other file, or on something that isn't a file,
+	// is left alone.
+	other, _ := os.CreateTemp(dir, "other")
+	defer other.Close()
+	other.WriteString(strings.Repeat("y", 500))
+	if rotateFD(int(other.Fd()), path, 100) {
+		t.Error("rotated a descriptor that isn't the log file")
+	}
+	r, w, _ := os.Pipe()
+	defer r.Close()
+	defer w.Close()
+	if rotateFD(int(w.Fd()), path, 0) {
+		t.Error("rotated a pipe")
+	}
+}
+
+func TestVersionLines(t *testing.T) {
+	for _, tt := range []struct{ daemon, command, want string }{
+		{"0.1.1", "0.1.1", "Version:  0.1.1\n"},
+		{"0.1.0", "0.1.1", "run \"summon install\""},
+		{"", "0.1.1", "older than 0.1.0"},
+	} {
+		if got := versionLines(tt.daemon, tt.command); !strings.Contains(got, tt.want) {
+			t.Errorf("versionLines(%q, %q) = %q, want it to contain %q", tt.daemon, tt.command, got, tt.want)
+		}
+	}
+	if got := versionLines("0.1.1", "0.1.1"); strings.Contains(got, "install") {
+		t.Errorf("matching versions suggest a restart: %q", got)
 	}
 }

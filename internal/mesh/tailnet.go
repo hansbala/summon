@@ -70,6 +70,7 @@ type TailnetOptions struct {
 	ControlURL string
 	Ephemeral  bool
 	SendLogs   bool        // upload Tailscale's diagnostic logs to Tailscale
+	Verbose    bool        // pass every backend log line to Logf, not only the important ones
 	Logf       logger.Logf // backend logs; nil discards
 }
 
@@ -78,7 +79,11 @@ type TailnetOptions struct {
 func NewTailnet(o TailnetOptions) (*Tailnet, error) {
 	logf := logger.Discard
 	if o.Logf != nil {
-		logf = func(format string, args ...any) { o.Logf("%s", redactLinks(fmt.Sprintf(format, args...))) }
+		logf = func(format string, args ...any) {
+			if line := fmt.Sprintf(format, args...); o.Verbose || importantLine(line) {
+				o.Logf("%s", redactLinks(line))
+			}
+		}
 	}
 	if !o.SendLogs {
 		// The library uploads its logs, which name this device and its
@@ -166,6 +171,14 @@ func (m *Tailnet) Status(ctx context.Context) (Self, []Peer, error) {
 }
 
 func (m *Tailnet) Close() error { return m.srv.Close() }
+
+// importantLine reports whether a backend log line must be kept even when the
+// rest are dropped. The library's deadlock detector logs every goroutine's
+// stack just before it stops the process, and that is the only record of what
+// was stuck.
+func importantLine(line string) bool {
+	return strings.Contains(line, "watchdog goroutine stacks") || strings.Contains(line, "deadlock")
+}
 
 var linkRE = regexp.MustCompile(`https?://[^\s"'<>]+`)
 

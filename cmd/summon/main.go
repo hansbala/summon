@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"syscall"
@@ -200,15 +203,20 @@ func cmdUp(*flag.FlagSet) error {
 		return err
 	}
 
+	// If anything in the process panics, say what every goroutine was doing.
+	debug.SetTraceback("all")
+	logPath := filepath.Join(f.stateDir, "summon.log")
+	rotateStderr(logPath, maxLogSize)
+
 	opts := mesh.TailnetOptions{
 		Dir:        filepath.Join(f.stateDir, "tsnet"),
 		Hostname:   f.hostname,
 		ControlURL: f.controlURL,
 		SendLogs:   f.sendLogs,
-	}
-	if f.verbose {
-		opts.Logf = func(format string, a ...any) { log.Debug(fmt.Sprintf(format, a...)) }
-		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		Verbose:    f.verbose,
+		// Without -v only the lines that explain a failure get through.
+		// They can run to many lines, so they go to stderr as they are.
+		Logf: func(format string, a ...any) { fmt.Fprintf(os.Stderr, "tailscale: "+format+"\n", a...) },
 	}
 	network, err := mesh.NewTailnet(opts)
 	if err != nil {
@@ -227,7 +235,21 @@ func cmdUp(*flag.FlagSet) error {
 		Version:    shortVersion(),
 		Log:        log,
 	}, network)
-	if err := d.Run(ctx); err != nil && ctx.Err() == nil {
+	go func() {
+		for range time.Tick(time.Hour) {
+			rotateStderr(logPath, maxLogSize)
+		}
+	}()
+	err = d.Run(ctx)
+	if errors.Is(err, mesh.ErrStuck) {
+		// Closing a node in this state can block forever, so leave at once
+		// and let the service manager start a fresh daemon.
+		log.Error("exiting so that the service restarts", "reason", err)
+		fmt.Fprintln(os.Stderr, "goroutines when the node stopped responding:")
+		pprof.Lookup("goroutine").WriteTo(os.Stderr, 2)
+		os.Exit(1)
+	}
+	if err != nil && ctx.Err() == nil {
 		return err
 	}
 	return nil
@@ -263,11 +285,9 @@ func cmdStatus(*flag.FlagSet) error {
 	}
 
 	fmt.Printf("Node:     %s (%s)\n", orDash(st.Self.Name), st.Self.State)
-	if st.Version != "" {
-		fmt.Printf("Version:  %s\n", st.Version)
-		if mine := shortVersion(); mine != st.Version {
-			fmt.Printf("          this summon command is %s; run \"summon install\" to restart the daemon on it\n", mine)
-		}
+	fmt.Print(versionLines(st.Version, shortVersion()))
+	if st.Unhealthy {
+		fmt.Println("Health:   the Tailscale node isn't answering; the daemon restarts itself if this lasts a minute")
 	}
 	if st.Self.AuthURL != "" && st.Self.State != "Running" {
 		fmt.Printf("Sign in:  %s\n", st.Self.AuthURL)
@@ -295,6 +315,19 @@ func cmdStatus(*flag.FlagSet) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, state, p.Socket)
 	}
 	return w.Flush()
+}
+
+// versionLines describes the running daemon's version, and says when it is
+// not the version of this command.
+func versionLines(daemon, command string) string {
+	switch {
+	case daemon == "":
+		// Daemons before 0.1.0 don't report a version.
+		return fmt.Sprintf("Version:  older than 0.1.0\n          this summon command is %s; run \"summon install\" to restart the daemon on it\n", command)
+	case daemon != command:
+		return fmt.Sprintf("Version:  %s\n          this summon command is %s; run \"summon install\" to restart the daemon on it\n", daemon, command)
+	}
+	return fmt.Sprintf("Version:  %s\n", daemon)
 }
 
 func orDash(s string) string {

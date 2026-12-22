@@ -202,6 +202,8 @@ rules are strict:
   can't reach Rex through Summon.
 - **No log upload.** Tailscale's diagnostic logs stay on the machine unless
   you pass `--send-tailscale-logs`.
+- **Limits.** A daemon serves at most 256 inbound connections at once, and
+  repeated refusals are logged at most once a second.
 
 What you are trusting:
 
@@ -227,6 +229,13 @@ To update, run `brew upgrade summon` or replace the binary with a newer
 release, then run `summon install` again. It restarts the daemon on the new
 version and keeps the sign-in.
 `summon status` tells you when the daemon is older than the command.
+
+If the daemon's Tailscale node stops answering for a minute, the daemon logs
+what it was doing and exits, and the service starts a fresh one. Until then
+it refuses local connections at once, so Rex reports an error instead of
+hanging. The log is in the journal on Linux (`journalctl --user -u summon`)
+and in `~/.local/state/summon/summon.log` on macOS, where it is kept under
+10 MB.
 
 `summon uninstall` stops and removes the service. Delete
 `~/.local/state/summon` as well to forget the sign-in, and remove the device
